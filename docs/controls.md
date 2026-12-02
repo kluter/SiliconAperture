@@ -23,14 +23,17 @@ Right of the photo tabs, before the GitHub link and **?**.
 | Control | Action |
 |---|---|
 | **Autosave** switch | On (default): photos and measurements are kept in this browser. Off: the saved copy is deleted and nothing is saved |
+| **Not saved** | Only shown while something is not saved: point at it for the reason, click to see the message again |
+| **Retry** | Only shown when the saved work could not be read and autosave is paused: try again |
 | **Clear** | Delete the saved copy and start with one empty tab (asks first) |
 | **Try the Demo** | Open the demo photo |
+| **Use here** | Only on a tab covered by a newer one: reload it with the latest saved work, and save from here |
 
 ## Photo
 
 | Input | Action |
 |---|---|
-| Drop, `Ctrl+V` or **Browse** | Open a photo. With a photo already open, it opens in a new tab |
+| Drop, `Ctrl+V` or **Browse** | Open a photo. With a photo already open, it opens in a new tab. Values entered before the first photo stay; the photo's EXIF wins over them |
 | **Try the demo** | Open the demo photo with its EXIF (camera, focal length, GPS) |
 | Click | Place mark A, then B. The span fills in |
 | Drag a mark | Move it; span and result follow |

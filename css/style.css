@@ -989,6 +989,22 @@ a.icon-btn { text-decoration: none; }
   font-size: 16px; cursor: pointer; padding: 0 4px; flex-shrink: 0;
 }
 
+/* A newer browser tab saves now (coverTab in script.js), as in TracePoint */
+#other-tab {
+  position: fixed; inset: 0; z-index: 8500;
+  display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center;
+  background: #0a0a0a; color: #d6d6d6; font-size: 15px; line-height: 1.6;
+}
+#other-tab .btn-primary { height: 30px; padding: 0 14px; color: #ff5555; border-color: #ff5555; }
+
+/* Instead of the map when it cannot start (showNoMap in script.js) */
+#no-map {
+  position: absolute; inset: 0; z-index: 10;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px max(24px, calc(50% - 220px));
+  background: #0a0a0a; color: #d6d6d6; font-size: 14px; line-height: 1.6;
+}
+
 /* ─── HELP OVERLAY ──────────────────────────────────────────── */
 #help-card {
   position: fixed;
@@ -1233,7 +1249,9 @@ input.invalid,
 .autosave-ctl.not-owner label { color: #6e6e6e; }
 .btn-demo-top { height: 28px; padding: 0 12px; font-size: 11px; background: transparent; color: #a3a3a3; border-color: #2a2a2a; }
 .btn-demo-top:hover:not(:disabled) { background: #1e1e1e; color: #ddd; border-color: #383838; }
-.btn-clear-saved { font-size: 11px; padding: 0 10px; height: 24px; }
+.btn-clear-saved, .btn-retry-saved { font-size: 11px; padding: 0 10px; height: 24px; }
+.btn-retry-saved { color: #ff5555; border-color: #ff5555; }
+.autosave-note { color: #ff5555; cursor: help; }   /* what is not saved: in its title (showAutosaveTrouble) */
 .btn-clear-saved:not(:disabled):hover { color: #ff5555; border-color: #ff5555; }
 /* On/off switch, as in ShadowFinder (neutral here: red is for the measurement) */
 .adjust-switch {

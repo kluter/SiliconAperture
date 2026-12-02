@@ -38,6 +38,8 @@
         <div class="autosave-ctl" id="autosave-ctl">
           <label for="sw-autosave" title="Keep the photos and measurements in this browser so a refresh does not lose them. Off deletes the saved copy.">Autosave</label>
           <input type="checkbox" id="sw-autosave" class="adjust-switch" role="switch" checked title="Keep the photos and measurements in this browser so a refresh does not lose them. Off deletes the saved copy.">
+          <span id="autosave-note" class="autosave-note" role="status" hidden>Not saved</span>
+          <button type="button" id="btn-retry-saved" class="btn-retry-saved" style="display:none" title="Your saved work could not be read, so autosave is paused: try again">Retry</button>
           <button type="button" id="btn-clear-saved" class="btn-clear-saved" disabled title="Delete the saved photos and measurements and start empty">Clear</button>
         </div>
         <button type="button" id="btn-demo-top" class="btn-demo-top" title="Load the demo photo; mark both ends of the object, then measure the distance on the map">Try the Demo</button>
