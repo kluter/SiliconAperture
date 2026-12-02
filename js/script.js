@@ -111,8 +111,15 @@ let exifFocal    = null;   // focal length from the photo's EXIF (mm): wins over
 let exifSensor   = null;   // {w, h} (mm) from the EXIF 35 mm equivalent, when the database camera did not fit: × brings it back
 let exifGPS      = null;
 let loadSeq      = 0;      // bumped per photo, so a late EXIF read of an earlier photo is dropped
-let autosaveDb = null, autosaveTimer = null, autosaveReady = false, autosaveWarned = false;   // AUTOSAVE below
-let autosaveOwner = !navigator.locks;
+let autosaveDb = null, autosaveTimer = null, autosaveReady = false;   // AUTOSAVE below
+let autosaveFailing = false;  // the last save of the measurements failed
+let autosaveWarned  = '';     // the message shown about what is not saved, while it lasts
+let autosaveSince = 0;     // when the first change still waiting for its save was made
+let autosaveRunning = 0;   // saves begun but not finished
+let autosavePaused = false;   // the saved work could not be read: nothing is written over it
+let autosaveClearing = 0;
+const TAB_KEY = 'sa-tab';   // localStorage: the browser tab that saves (AUTOSAVE below)
+const TAB_ID  = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);  // deletions begun but not finished: nothing is written until then
 let autosaveOn = (() => { try { return localStorage.getItem('sa-autosave') !== '0'; } catch (err) { return true; } })();   // the header's Autosave switch
 
 const CUSTOM_IDX = CAMERA_DB.findIndex(c => c.brand === '—');
@@ -245,14 +252,18 @@ async function readExif(tab, seq) {
   if (!t && !g) return;
 
   if (t) {
-    const f   = typeof t.FocalLength === 'number' && t.FocalLength > 0 ? t.FocalLength : null;
-    const f35 = typeof t.FocalLengthIn35mmFormat === 'number' && t.FocalLengthIn35mmFormat > 0 ? t.FocalLengthIn35mmFormat : null;
+    // Damaged photos can hold anything here: what is not of the right kind is left out
+    const positive = v => Number.isFinite(v) && v > 0 ? v : null;
+    const text     = v => typeof v === 'string' ? v : '';
+    const f   = positive(t.FocalLength);
+    const f35 = positive(t.FocalLengthIn35mmFormat);
     exifFocal = f;   // before the camera match, so selectCamera keeps it
 
-    const camera = [t.Make, t.Model].filter(Boolean).join(' ').trim();
+    const make = text(t.Make), model = text(t.Model);
+    const camera = [make, model].filter(Boolean).join(' ').trim();
     if (camera) {
       setExifCell('exif-camera-val', camera);
-      autoSelectCamera(t.Make, t.Model);
+      autoSelectCamera(make, model);
     }
 
     if (f) {
@@ -272,10 +283,9 @@ async function readExif(tab, seq) {
   }
 
   // exifr.gps() returns { latitude, longitude } in decimal degrees, or undefined
-  if (g && isFinite(g.latitude) && isFinite(g.longitude)) {
-    exifGPS = { lat: g.latitude, lng: g.longitude };
-    showExifGps(exifGPS, true);
-  }
+  // (a damaged position, such as latitude 95, counts as none)
+  exifGPS = g ? validLatLng(g.latitude, g.longitude) : null;
+  if (exifGPS) showExifGps(exifGPS, true);
 
   compute();
 }
@@ -321,9 +331,10 @@ function applyExifSensor(f, f35) {
   const dbCam = camIdx !== null && camIdx !== CUSTOM_IDX ? CAMERA_DB[camIdx] : null;
   exifSensor = { w: +longMm.toFixed(2), h: +shortMm.toFixed(2) };
   setExifSensorFields();
+  if (camIdx !== null) clearCameraSelection();   // "By hand" and the presets too
   if (dbCam) {
-    clearCameraSelection();
-    showToast(`This photo does not match the ${dbCam.label} main camera (another lens, or a crop). ` +
+    showToast((dbCam.brand === 'Preset' ? `This photo's EXIF does not fit "${dbCam.label}". `
+                : `This photo does not match the ${dbCam.label} main camera (another lens, or a crop). `) +
               'Sensor size taken from its 35 mm equivalent instead.', 'success');
   }
 }
@@ -362,6 +373,9 @@ const BRAND_MAP = {
 // it's penalised so a base model doesn't wrongly match a Pro/Max entry.
 const VARIANT_WORDS = new Set(['pro', 'max', 'plus', 'ultra', 'fold', 'mini', 'xr', 'xs', 'classic']);
 
+// Words that many models share: on their own they do not name one ("iPad Air" is no "iPhone Air")
+const SHARED_WORDS = new Set([...VARIANT_WORDS, 'air', 'lite', 'se', 'neo', '5g', '4g', 'lte']);
+
 function autoSelectCamera(make, model) {
   const normMake  = (make  || '').toLowerCase();
   const normModel = (model || '').toLowerCase();
@@ -389,14 +403,16 @@ function autoSelectCamera(make, model) {
     const normLabel = cam.label.toLowerCase();
     const labelSet  = new Set(words(normLabel));
     if (!modelNumbers.every(w => labelSet.has(w))) return;
-    const matchCount = modelWords.filter(w => labelSet.has(w)).length;
-    if (matchCount === 0) return;
+    const matched = modelWords.filter(w => labelSet.has(w));
+    if (!matched.some(w => !SHARED_WORDS.has(w))) return;
 
     // Penalise variant words (Pro, Max…) the EXIF model doesn't mention. A label lists
     // alternatives with "/" ("iPhone 15 / 15 Plus"): the best-fitting alternative counts.
-    const extraVariants = Math.min(...normLabel.split('/').map(alt =>
-      words(alt).filter(w => VARIANT_WORDS.has(w) && !modelSet.has(w)).length));
-    const score = matchCount * 10 - extraVariants * 3;
+    // Then the one with the fewest other words: "Galaxy A32" before "Galaxy A32 5G".
+    const alts = normLabel.split('/').map(alt => words(alt).filter(w => !modelSet.has(w)));
+    const extraVariants = Math.min(...alts.map(extra => extra.filter(w => VARIANT_WORDS.has(w)).length));
+    const extraWords    = Math.min(...alts.map(extra => extra.length));
+    const score = matched.length * 10 - extraVariants * 3 - extraWords * 0.1;
 
     if (score > bestScore) { bestScore = score; bestIdx = i; }
   });
@@ -512,7 +528,13 @@ let tabSeq = 0;
 let liveTab = null;
 const newTabId = () => `t${Date.now().toString(36)}${(tabSeq++).toString(36)}`;
 // exifDone: the photo's EXIF was read (a tab left before that reads it when shown again)
-const emptyTab = () => ({ id: newTabId(), name: null, file: null, img: null, state: null, exifDone: false });
+// opened: its photo was shown once, or comes from the saved work
+// failed: it is the shown tab, but its photo could not be opened (a click on the tab tries again)
+// lost: { name, size } of a photo that is not here: it could not be read, or did not fit in the storage
+const emptyTab = () => ({ id: newTabId(), name: null, file: null, img: null, state: null, exifDone: false,
+                          opened: false, failed: false, lost: null });
+const hasPhoto  = t => !!(t.file || t.lost);
+const photoInfo = t => t.lost || (t.file && { name: t.file.name, size: t.file.size });
 tabs.push(emptyTab());
 liveTab = tabs[0];
 
@@ -572,16 +594,16 @@ function applyState(s) {
   if (idx >= 0) setCameraLabel(idx); else clearCameraSelection();
   unknownCam = !!s.unknownCam;
 
+  exifGPS = s.exifGPS ? validLatLng(s.exifGPS.lat, s.exifGPS.lng) : null;   // older saves may hold an impossible one
   let anyExif = false;
   EXIF_IDS.forEach(id => {
-    const t = s.exifCells?.[id];
+    const t = id === 'exif-gps-val' && !exifGPS ? null : s.exifCells?.[id];
     $(id).textContent = t ?? '—';
     $(id).classList.toggle('has-data', t != null);
     if (t != null) anyExif = true;
   });
   $('exif-focal-eq').textContent = s.exifEq || '';
   $('btn-exif').classList.toggle('has-data', anyExif);
-  exifGPS = s.exifGPS || null;
   if (exifGPS) showExifGps(exifGPS, false);
   syncGpsButton();
 
@@ -611,10 +633,11 @@ function setCameraLabel(idx) {
 async function showTab(t) {
   const seq = ++loadSeq;
   liveTab = null;
+  t.failed = false;
   resetPhotoState();
   img = null;
   photoName = t.name;
-  if (!t.file) {
+  if (!hasPhoto(t)) {
     liveTab = t;
     overlay.classList.remove('hidden');
     drawCanvas();
@@ -622,13 +645,18 @@ async function showTab(t) {
     renderTabs();
     return;
   }
-  const im = t.img || await decodeImage(t.file);
+  const file = t.file || await readPhoto(t.id).catch(() => null);
+  const im = file && (t.img || await decodeImage(file));
   if (seq !== loadSeq) return;   // another tab was chosen meanwhile
-  if (!im) {
+  if (!im && !t.opened) {
     showToast('Could not open this file: it is not an image the browser can read, or it is damaged.');
     closeTab(tabs.indexOf(t), true);
     return;
   }
+  if (!im) { showFailed(t); return; }   // short of memory, say
+  t.file = file;
+  t.lost = null;
+  t.opened = true;
   // Only the shown photo stays decoded: a 50 MP photo is ~200 MB of pixels. Another tab's
   // photo is decoded again from its file when that tab is shown.
   tabs.forEach(o => { if (o !== t) o.img = null; });
@@ -639,8 +667,13 @@ async function showTab(t) {
   // touched); a tab shown again that has something on the map stops it now.
   if (t.state?.exifGPS || t.state?.mapPtA || t.state?.mapPtB) stopSpin();
   resizeCanvas();
-  if (t.state) applyState(t.state);
-  else { fitImage(); compute(); }
+  try {
+    if (t.state) applyState(t.state);
+    else { fitImage(); compute(); }
+  } catch (err) {   // damaged
+    showFailed(t);
+    throw err;
+  }
   if (!t.exifDone) readExif(t, seq);
   t.state = null;   // the shown tab's state is the live one
   liveTab = t;
@@ -649,23 +682,47 @@ async function showTab(t) {
   scheduleAutosave();
 }
 
+// The shown tab's photo could not be opened. What was measured on it stays in its snapshot, and a
+// click on the tab tries again (guideStatus says so).
+function showFailed(t) {
+  t.failed = true;
+  resetPhotoState();
+  img = null;
+  overlay.classList.remove('hidden');
+  drawCanvas();
+  compute();
+  renderTabs();
+}
+
 function switchTab(i) {
-  if (i === activeTab || !tabs[i]) return;
+  if (!tabs[i] || (i === activeTab && !tabs[i].failed)) return;
   stashLiveTab();
   activeTab = i;
   showTab(tabs[i]);
 }
 
-// A new photo: into the shown tab if that one is empty, else into a new tab
+// A new photo: into the shown tab if that one is empty, else into a new tab. One that a tab is
+// missing goes back there, to what was measured on it.
 function openPhotoInTab(file, name) {
+  const missing = tabs.find(o => (o.lost || o.failed) && photoInfo(o).name === file.name && photoInfo(o).size === file.size);
+  if (missing) {
+    stashLiveTab();
+    missing.file = file; missing.lost = null;
+    activeTab = tabs.indexOf(missing);
+    autosavePutImage(missing);
+    showTab(missing);
+    return;
+  }
   let t = tabs[activeTab];
-  if (t.file) {
+  if (hasPhoto(t)) {
     stashLiveTab();
     t = emptyTab();
     tabs.push(t);
     activeTab = tabs.length - 1;
   }
-  t.file = file; t.name = name; t.img = null; t.state = null; t.exifDone = false;
+  // What was entered before the photo stays (its EXIF is read after that, and wins)
+  const entered = t === liveTab ? captureState() : null;
+  t.file = file; t.name = name; t.img = null; t.state = entered; t.exifDone = false;
   autosavePutImage(t);
   showTab(t);
 }
@@ -688,7 +745,7 @@ function closeTab(i, quiet = false) {
   if (!tabs.length) tabs.push(emptyTab());
   if (i < activeTab || activeTab >= tabs.length) activeTab = Math.max(0, activeTab - 1);
   if (wasActive) showTab(tabs[activeTab]); else renderTabs();
-  if (!tabs.some(t => t.file) && map) { showWholeGlobe(); map.once('moveend', startIdleSpin); }
+  if (!tabs.some(hasPhoto) && map) { showWholeGlobe(); map.once('moveend', startIdleSpin); }
   if (!quiet) scheduleAutosave();
 }
 
@@ -723,7 +780,7 @@ let tabsKey = null;   // what the strip shows now: rebuilt only when that change
 function renderTabs() {
   updateAutosaveControls();
   const liveState = resultBar.classList.contains('has-result') ? 'result' : img ? 'loaded' : '';
-  const dotOf = (t, i) => i === activeTab ? liveState : t.state?.hasResult ? 'result' : t.file ? 'loaded' : '';
+  const dotOf = (t, i) => i === activeTab ? liveState : t.state?.hasResult ? 'result' : hasPhoto(t) ? 'loaded' : '';
   if (tabs[activeTab]) tabs[activeTab].name = photoName;
   const key = tabs.map((t, i) => `${t.id}:${t.name}:${dotOf(t, i)}`).join('|') + `#${activeTab}`;
   if (key === tabsKey) return;
@@ -736,7 +793,7 @@ function renderTabs() {
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', String(i === activeTab));
     tab.tabIndex = i === activeTab ? 0 : -1;
-    tab.title = (t.name || `Photo ${i + 1}: no photo yet`) + (t.file ? ' · double-click the name to rename' : '');
+    tab.title = (t.name || `Photo ${i + 1}: no photo yet`) + (hasPhoto(t) ? ' · double-click the name to rename' : '');
     const dot = document.createElement('span');
     const state = dotOf(t, i);
     dot.className = 'photo-dot' + (state ? ' ' + state : '');
@@ -752,8 +809,8 @@ function renderTabs() {
       switchTab(j);
       wrap.querySelectorAll('.photo-tab')[j]?.focus();
     });
-    if (t.file) name.addEventListener('dblclick', e => { e.stopPropagation(); renameTab(i, name); });
-    if (t.file || tabs.length > 1) {
+    if (hasPhoto(t)) name.addEventListener('dblclick', e => { e.stopPropagation(); renameTab(i, name); });
+    if (hasPhoto(t) || tabs.length > 1) {
       const close = document.createElement('button');
       close.type = 'button';
       close.className = 'photo-tab-close';
@@ -821,7 +878,8 @@ function moveMarkTo(e) {
   requestDraw();
 }
 window.addEventListener('mousemove', e => { if (dragMark) moveMarkTo(e); });
-window.addEventListener('mouseup', () => {
+window.addEventListener('mouseup', e => {
+  if (e.button === 0 || e.button === 1) panStart = null;   // also when the button is let go outside the photo
   if (!dragMark) return;
   if (spanDirty) { spanDirty = false; computePixelSpan(); }   // the last position, without waiting for the frame
   dragMark = null;
@@ -853,8 +911,7 @@ canvas.addEventListener('mousemove', e => {
 });
 canvas.addEventListener('mouseup', e => {
   if (dragMark) return;   // the end of a mark drag, not a click (the window handler ends it)
-  if (e.button === 0 && !hasDragged) handleCanvasClick(e);
-  if (e.button === 0 || e.button === 1) panStart = null;
+  if (e.button === 0 && panStart && !hasDragged) handleCanvasClick(e);   // (panStart: the press began on the photo, too)
 });
 // Zoom follows how far the wheel moved: one mouse notch (~100 px) is 12 %, a trackpad's many
 // small events add up to the same, rather than 12 % each. From a quarter of the fitted size
@@ -915,6 +972,8 @@ const GUIDE_STEPS = [
 ];
 
 function guideStatus() {
+  if (tabs[activeTab]?.failed)
+    return { idx: 0, hint: 'This photo could not be opened. Its measurements are kept: click its tab to try again, or add the same photo again' };
   if (!img) return { idx: 0, hint: 'Drop or paste a photo, or browse · no photo at hand? try the demo' };
   if (!unknownCam && sensorW !== null && focalLength === null)   // a body without its lens (APS-C, full frame…)
     return { idx: 1, hint: 'Enter the lens focal length above', await: 'focal-length-input' };
@@ -923,6 +982,7 @@ function guideStatus() {
   if (pixelSpan === null)
     return { idx: 2, hint: markA ? 'Click the other end of the object'
                                  : 'Click both ends of the object · scroll to zoom, drag to pan' };
+  if (!(pixelSpan > 0)) return { idx: 2, hint: 'Both marks are on the same spot: drag one to the other end' };
   if (solveMode === 'distance') {
     if (knownSize === null || solvedDistance === null) return { idx: 3, hint: "Enter the object's real size above" };
     if (mapPtA === null) return { idx: 3, hint: 'Click where the object is on the map to draw the ring' };
@@ -973,6 +1033,10 @@ function updateGuide() {
   h.className = 'step-hint' + (cls ? ' ' + cls : '');
   updateDiagram();
   scheduleAutosave();
+
+  // These follow from the marks and fields, whatever changed them
+  document.getElementById('btn-reset-marks').disabled = !markA;
+  INPUT_IDS.forEach(id => positiveValue(document.getElementById(id)));
 
   // Mark the input the current step waits for.
   let awaitId = null;
@@ -1596,6 +1660,8 @@ function jumpToCustom() {
 // The marks only, state and inputs; the caller recomputes
 function clearMarks() {
   markA = null; markB = null; pixelSpan = null;
+  dragMark = null; spanDirty = false;   // a mark being dragged goes too
+  canvas.style.cursor = '';
   document.getElementById('pixel-span-input').value = '';
   document.getElementById('span-source').textContent = 'click two points on photo';
   document.getElementById('btn-reset-marks').disabled = true;
@@ -1611,6 +1677,7 @@ function resetMarks() {
 // points. Shared by "new photo" and by loading a photo over another one. The caller recomputes.
 function resetPhotoState() {
   clearMarks();
+  panStart = null;   // a press on the photo before is no click on the next one
   exifFocal = null; exifSensor = null; exifGPS = null;
   syncGpsButton();
   focalLength = null; sensorW = null; sensorH = null; distance = null; distanceFromMap = false;
@@ -1672,8 +1739,18 @@ const TILE_SETS = {
 let mapReady = Promise.resolve();
 let activeBaseIds = [];
 
+// Without WebGL 2 there is no map: the map side says so, and everything else goes on without it
+function showNoMap(err) {
+  console.error('SiliconAperture: the map could not start.', err);
+  const note = document.createElement('div');
+  note.id = 'no-map';
+  note.setAttribute('role', 'alert');
+  note.textContent = 'The map could not start: it needs WebGL 2. Switch on hardware acceleration or use another browser, then reload the page. Measuring on the photo still works: type the distance or size.';
+  document.getElementById('map-section').appendChild(note);
+}
+
 function initMap() {
-  map = new maplibregl.Map({
+  const options = {
     container: 'map-container',
     style: {
       version: 8,
@@ -1689,7 +1766,8 @@ function initMap() {
     // and half of MapLibre's default speed (0.8°/px is twitchy).
     aroundCenter: false,
     rotateSpeed: 0.4
-  });
+  };
+  try { map = new maplibregl.Map(options); } catch (err) { map = null; showNoMap(err); return; }
   mapReady = new Promise(resolve => map.once('load', resolve));
   map.setVerticalFieldOfView(CAMERA_FOV);
   map.addControl(new maplibregl.NavigationControl({ showZoom: false, showCompass: true, visualizePitch: true }), 'top-right');
@@ -2058,7 +2136,7 @@ function formatMapDist(d) {
 // Called from renderMarks() and updateGuide(), so it follows every change of state.
 function updateMapHint() {
   const el = document.getElementById('map-hint-text');
-  const ready = img !== null && (unknownCam || (sensorW !== null && focalLength !== null)) && pixelSpan !== null;
+  const ready = img !== null && (unknownCam || (sensorW !== null && focalLength !== null)) && pixelSpan > 0;
   let text = '', cls = '';
   if (solveMode === 'distance') {
     if (objectRing && mapPtA && solvedDistance !== null) {
@@ -2113,7 +2191,8 @@ const COORD_RE   = new RegExp(String.raw`(?<![a-z])([NSEW])\s*${COORD_BODY}|${CO
 // Returns { lat, lng } or null. A hemisphere letter decides the axis, so "13.4E 52.5N" works too.
 function parseCoordInput(raw) {
   let s = raw.trim()
-    .replace(/[′’ʼ‘]/g, "'").replace(/[″”“]/g, '"').replace(/''/g, '"');
+    .replace(/[′’ʼ‘]/g, "'").replace(/[″”“]/g, '"').replace(/''/g, '"')
+    .replace(/(^|[\s,;:=(])[−–]\s?(?=\d)/g, '$1-');   // typographic minus signs: a "−74" must not turn into 74
   // Decimal commas ("52,52 13,405"), when something else separates the two numbers
   if (/\d,\d/.test(s) && /[\s;]/.test(s)) s = s.replace(/(\d),(\d)/g, '$1.$2');
 
@@ -2121,14 +2200,16 @@ function parseCoordInput(raw) {
   for (const m of s.matchAll(COORD_RE)) {
     const [d, min, sec, letter] = m[1] ? [m[2], m[3], m[4], m[1]] : [m[5], m[6], m[7], m[8]];
     const mm = min ? parseFloat(min) : 0, ss = sec ? parseFloat(sec) : 0;
-    if (mm >= 60 || ss >= 60) return null;
+    if (coords.length < 2 && (mm >= 60 || ss >= 60)) return null;
     const dir = (letter || '').toUpperCase();
     let v = Math.abs(parseFloat(d)) + mm / 60 + ss / 3600;
     if (d.startsWith('-') || dir === 'S' || dir === 'W') v = -v;
-    coords.push({ v, axis: dir === 'N' || dir === 'S' ? 'lat' : dir === 'E' || dir === 'W' ? 'lng' : null });
-    if (coords.length === 2) break;
+    coords.push({ v, axis: dir === 'N' || dir === 'S' ? 'lat' : dir === 'E' || dir === 'W' ? 'lng' : null,
+                  whole: !/[.]/.test(d) && !min && !sec });
   }
   if (coords.length < 2) return null;
+  // "52 31.5, 13 24.3" is degrees and minutes without their signs, not 52 and 31.5: not guessed
+  if (coords.length >= 4 && coords[0].whole) return null;
   let [a, b] = coords;
   if (a.axis && a.axis === b.axis) return null;            // two latitudes, or two longitudes
   if (a.axis === 'lng' || b.axis === 'lat') [a, b] = [b, a]; // written longitude first
@@ -2149,6 +2230,12 @@ function parseCoordinates(text) {
   if (/^https?:\/\//i.test(s)) {
     const known = parseCoordinateUrl(s);
     if (known !== undefined) return known;
+    // A Google Maps place link: "@" is only the middle of the map, the place itself follows as
+    // !3dLAT!4dLNG. With several places the map decides. "@…,3a" is Street View: the photo's own spot
+    if (/^https?:\/\/([a-z0-9-]+\.)*google\.[a-z.]+\//i.test(s) && !/@[-\d.,]+,3a,/.test(s)) {
+      const places = new Map([...s.replace(/%21/g, '!').matchAll(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/g)].map(p => [p[0], p]));
+      if (places.size === 1) { const [p] = places.values(); return validLatLng(+p[1], +p[2]); }
+    }
     const m = s.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/) ||
               s.match(/[?&](?:q|ll|query|center)=(-?\d+(?:\.\d+)?)(?:,|%2C)\s*(-?\d+(?:\.\d+)?)/i);
     return m ? validLatLng(+m[1], +m[2]) : null;
@@ -2545,182 +2632,360 @@ splitter.setAttribute('aria-valuemax', SPLIT_MAX);
 // A refresh keeps the work (ported from TracePoint): IndexedDB "siliconaperture", key "state"
 // holds the tabs with what was measured on each, the map view and the basemap; key
 // "img:<tab id>" holds each tab's photo file. Nothing leaves the browser. Closing a tab
-// deletes its saved copy. Only one browser tab writes (the one holding the Web Lock); a second
-// one restores the saved work but keeps its changes to itself until the first is closed.
+// deletes its saved copy. One browser tab at a time (as in TracePoint): the newest tab takes over
+// the saved work, and the one before is covered until it is reloaded (Use here). So there is only
+// ever one version of the work. With autosave off, tabs have nothing to do with each other.
 const AUTOSAVE_STORE = 'autosave';
-const AUTOSAVE_LOCK  = 'siliconaperture-autosave';
+let savedView = null;   // the map view as it was saved, for a start without a map
+function claimAutosave() { storageSet(TAB_KEY, TAB_ID); }
+function ownsAutosave()  { return (storageGet(TAB_KEY) ?? TAB_ID) === TAB_ID; }   // without localStorage: this one
+function autosaveIsOff() { return storageGet('sa-autosave') === '0'; }            // switched off, in whichever tab
 
-function claimAutosave() {
-  if (!navigator.locks) return Promise.resolve();
-  const hold = () => new Promise(() => {});   // never settles: the lock lasts as long as the page
-  return new Promise(resolve => {
-    navigator.locks.request(AUTOSAVE_LOCK, { ifAvailable: true }, lock => {
-      if (!lock) { resolve(); return; }
-      autosaveOwner = true;
-      resolve();
-      return hold();
-    }).catch(() => { autosaveOwner = true; resolve(); });
-  }).then(() => {
-    if (autosaveOwner) return;
-    showToast('SiliconAperture is open in another tab. Changes here are not saved until that tab is closed.');
-    navigator.locks.request(AUTOSAVE_LOCK, () => {
-      autosaveOwner = true;
-      if (autosaveReady) { tabs.forEach(autosavePutImage); autosaveWrite(); }
-      updateAutosaveControls();
-      return hold();
-    }).catch(() => {});
-  });
+// Work here that is not saved. Use here would lose it, so such a tab is never covered.
+function autosaveTrouble() { return autosavePaused || autosaveFailing || tabs.some(t => t.photoSaveFailed); }
+
+// Another tab was opened, or switched autosave off
+function checkOtherTabs() {
+  if (!autosaveOn) return;
+  if (autosaveIsOff()) {
+    const owned = ownsAutosave();
+    autosaveOn = false;   // also if it is switched on again elsewhere: that is for the work there
+    // That tab has deleted the saved copy, but a save begun here may have come after it
+    if (owned || autosavePaused) autosaveClearStore();
+    else { clearTimeout(autosaveTimer); autosaveTimer = null; }
+  } else if (!ownsAutosave()) {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+    if (!autosaveTrouble()) coverTab();
+    else showToast('SiliconAperture was opened in another tab, which saves from now on. This tab no longer saves: keep it open until its work is safe.');
+  }
+  updateAutosaveControls();
 }
+window.addEventListener('storage', e => { if (e.key === TAB_KEY || e.key === 'sa-autosave') checkOtherTabs(); });
 
+function coverTab() {
+  if (document.getElementById('other-tab')) return;
+  const cover = document.createElement('div');
+  cover.id = 'other-tab';
+  cover.setAttribute('role', 'alert');
+  const text = document.createElement('span');
+  text.textContent = 'SiliconAperture is open in another tab.';
+  const use = document.createElement('button');
+  use.type = 'button';
+  use.className = 'btn-primary';
+  use.textContent = 'Use here';
+  use.title = 'Reload this tab with the saved work, and save from here';
+  use.onclick = () => location.reload();   // this is the newest tab then
+  cover.append(text, use);
+  document.body.appendChild(cover);
+  document.getElementById('app').inert = true;   // the keyboard cannot reach what is under it either
+  use.focus();
+}
+// Keys, pasting and dropping stay out of the page under the cover: what they changed could not be saved
+['keydown', 'paste', 'drop'].forEach(type => window.addEventListener(type, e => {
+  if (!document.getElementById('other-tab') || (type === 'keydown' && ['Tab', 'Enter', ' '].includes(e.key))) return;
+  e.stopPropagation();
+  e.preventDefault();
+}, true));
+
+// A connection the browser closes later (site data cleared, storage trouble) is opened again on the
+// next use, as in TracePoint. A first open that fails is not tried again: the restore never saw what
+// is saved, so a later write could replace it.
+let autosaveDbWorked = false;
 function openAutosaveDb() {
   if (!autosaveDb) autosaveDb = new Promise((resolve, reject) => {
     const req = indexedDB.open('siliconaperture', 1);
     req.onupgradeneeded = () => req.result.createObjectStore(AUTOSAVE_STORE);
     req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => { autosaveDb = null; };   // closed by the browser
       // Another page deleting or upgrading the database must not wait on this one
-      req.result.onversionchange = () => { req.result.close(); autosaveDb = null; };
-      resolve(req.result);
+      db.onversionchange = () => { db.close(); autosaveDb = null; };
+      autosaveDbWorked = true;
+      resolve(db);
     };
     req.onblocked = () => reject(new Error('autosave database blocked by another tab'));
-    req.onerror   = () => reject(req.error);
+    req.onerror   = () => { if (autosaveDbWorked) autosaveDb = null; reject(req.error); };
   });
   return autosaveDb;
 }
 
-// One transaction on the store; resolves with the result of the request fn returns (if any)
-function autosaveTx(mode, fn) {
-  return openAutosaveDb().then(db => new Promise((resolve, reject) => {
-    const tx  = db.transaction(AUTOSAVE_STORE, mode);
+// One transaction on the store; resolves with the result of the request fn returns (if any).
+// commit: fn makes all its requests at once, so the transaction is committed right away. Without
+// that, it waits for the page to handle their results, which a page being closed no longer does.
+function autosaveTx(mode, fn, commit = false) {
+  const open = () => openAutosaveDb().then(db => db.transaction(AUTOSAVE_STORE, mode));
+  return open().catch(err => {
+    if (err?.name !== 'InvalidStateError' || !autosaveDbWorked) throw err;
+    autosaveDb = null;   // the connection was closed without a word
+    return open();
+  }).then(tx => new Promise((resolve, reject) => {
     const req = fn(tx.objectStore(AUTOSAVE_STORE));
     tx.oncomplete = () => resolve(req?.result);
     tx.onerror = tx.onabort = () => reject(tx.error);
+    if (commit) tx.commit?.();
   }));
 }
 
-function autosaveFailed() {
-  if (autosaveWarned) return;
-  autosaveWarned = true;
-  showToast('Autosave failed: browser storage is full or blocked.');
+const FAILED_NOTE = "Autosave isn't working: browser storage is full or blocked. Your latest changes are not saved in this browser.";
+const photoNote = t => `The photo "${t.name}" could not be saved: browser storage may be full. Its measurements are saved separately. Keep the photo file: after a reload, adding it again brings them back.`;
+
+// What is not saved, the most serious first; '' when everything is
+function troubleText() {
+  if (!autosaveOn) return '';
+  if (autosavePaused) return PAUSED_NOTE;
+  if (autosaveFailing) return FAILED_NOTE;
+  const t = tabs.find(t => t.photoSaveFailed);
+  return t ? photoNote(t) : '';
+}
+// As in TracePoint: one message when something stops being saved, and a note next to Autosave until
+// everything is saved again
+function showAutosaveTrouble() {
+  const text = troubleText(), note = document.getElementById('autosave-note');
+  if (text && !autosaveWarned) showToast(text);
+  autosaveWarned = text;
+  note.hidden = !text;
+  note.title = text;
+}
+function autosaveWriteFailed() {
+  autosaveFailing = true;
+  showAutosaveTrouble();
 }
 
-function scheduleAutosave() {
-  if (!autosaveOn || !autosaveReady || !autosaveOwner) return;
-  clearTimeout(autosaveTimer);
-  autosaveTimer = setTimeout(autosaveWrite, 400);
+// Looked up before every write, so a tab can never write over the work of a newer one
+function autosaveWrites() {
+  return autosaveOn && autosaveReady && !autosaveClearing && !autosavePaused && ownsAutosave() && !autosaveIsOff();
 }
+
+// Saves shortly after the last change, and at the latest 2 s after the first one that waits
+function scheduleAutosave() {
+  if (!autosaveWrites()) return;
+  const now = performance.now();
+  if (autosaveTimer === null) autosaveSince = now;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(autosaveWrite, Math.max(0, Math.min(400, autosaveSince + 2000 - now)));
+}
+
+// A photo tab's measurements as they are now: the shown tab's from the page, the others' snapshots
+const tabState = t => t === liveTab ? (t.file ? captureState() : null) : t.state;
 
 function autosaveWrite() {
   clearTimeout(autosaveTimer);
   autosaveTimer = null;
-  if (!autosaveOn || !autosaveReady || !autosaveOwner) return;
-  const c = map ? map.getCenter() : null;
+  if (!autosaveWrites()) return;
+  const c = map ? map.getCenter() : null;   // (without a map, the saved view stays as it was)
   const data = {
     v: 1,
     active: activeTab,
-    tabs: tabs.map(t => ({ id: t.id, name: t.name, hasFile: !!t.file, exif: !!t.exifDone,
-                           state: t === liveTab ? (t.file ? captureState() : null) : t.state })),
-    map: c ? { center: [c.lng, c.lat], zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() } : null,
+    tabs: tabs.map(t => ({ id: t.id, name: t.name, hasFile: hasPhoto(t), photo: photoInfo(t), exif: !!t.exifDone,
+                           state: tabState(t) })),
+    map: c ? { center: [c.lng, c.lat], zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() } : savedView,
     basemap: currentTile
   };
-  const keep = new Set(tabs.filter(t => t.file).map(t => 'img:' + t.id));
-  const json = tabs.some(t => t.file) ? JSON.stringify(data) : null;
+  const savedIds = tabs.filter(hasPhoto).map(t => t.id);
+  const json = savedIds.length ? JSON.stringify(data) : null;
+  // The measurements have a transaction of their own, so a photo that does not fit cannot undo
+  // them. The photos follow once they are saved: until then, the older copy still needs its own.
+  autosaveRunning++;
   autosaveTx('readwrite', store => {
     if (json) store.put(json, 'state'); else store.delete('state');
-    store.getAllKeys().onsuccess = e => {
-      const have = new Set(e.target.result);
-      have.forEach(k => { if (k !== 'state' && !keep.has(k)) store.delete(k); });   // photos of closed tabs
-      tabs.forEach(t => { if (t.file && !have.has('img:' + t.id)) store.put(t.file, 'img:' + t.id); });
-    };
-  }).catch(autosaveFailed);
+  }, true).finally(() => { autosaveRunning--; }).then(() => {
+    autosaveFailing = false;   // it works (again)
+    showAutosaveTrouble();
+    autosaveTidyPhotos(savedIds);
+  }, autosaveWriteFailed);
 }
 
+// Photos of closed tabs go, missing ones are put back. savedIds: the tabs in the state just saved;
+// those open now stay too. A failure needs no message, the measurements are saved: the next save
+// tries again.
+function autosaveTidyPhotos(savedIds) {
+  if (!autosaveWrites()) return;
+  let have = new Set(), freed = false;
+  autosaveTx('readwrite', store => {
+    const keep = new Set([...savedIds, ...tabs.filter(hasPhoto).map(t => t.id)].map(id => 'img:' + id));
+    store.getAllKeys().onsuccess = e => {
+      have = new Set(e.target.result);
+      have.forEach(k => { if (k !== 'state' && !keep.has(k)) { store.delete(k); freed = true; } });
+    };
+  }).then(() => {
+    if (freed) tabs.forEach(t => { t.photoSaveFailed = false; });   // there is room again: try once more
+    tabs.forEach(t => { if (!have.has('img:' + t.id) && !t.photoSaveFailed) autosavePutImage(t); });
+  }).catch(() => {});
+}
+
+// One photo. A failed one is not tried again with every edit, only once there may be room for it.
 function autosavePutImage(t) {
-  if (!autosaveOn || !autosaveReady || !autosaveOwner || !t.file) return;
-  autosaveTx('readwrite', store => { store.put(t.file, 'img:' + t.id); }).catch(autosaveFailed);
+  if (!autosaveWrites() || !t.file || !tabs.includes(t)) return;
+  const file = t.file, key = 'img:' + t.id;
+  autosaveTx('readwrite', store => { store.put(file, key); }, true).then(() => false, () => true).then(failed => {
+    if (t.file !== file || t.photoSaveFailed === failed) return;
+    t.photoSaveFailed = failed && tabs.includes(t);
+    showAutosaveTrouble();
+  });
+}
+
+// Saves everything there is now, photos that did not fit before too
+function autosaveAgain() {
+  autosaveFailing = false;
+  tabs.forEach(t => { t.photoSaveFailed = false; });
+  autosaveWrite();
 }
 
 // Runs once at start: puts the saved tabs, map view and basemap back
 async function autosaveRestore() {
-  await claimAutosave();
-  if (!autosaveOn) { if (autosaveOwner) await autosaveClearStore(); autosaveReady = true; return; }
-  let data = null;
-  try {
-    const json = await autosaveTx('readonly', store => store.get('state'));
-    data = json ? JSON.parse(json) : null;
-  } catch (err) { autosaveReady = true; return; }   // no IndexedDB here: work without autosave
-  try {
-    if (data && Array.isArray(data.tabs)) {
-      const restored = [];
-      for (const td of data.tabs) {
-        if (!td || typeof td.id !== 'string' || !td.hasFile) continue;
-        const file = await autosaveTx('readonly', store => store.get('img:' + td.id));
-        // exif: older saves did not say; their tabs had it read before they were saved
-        if (file instanceof Blob) restored.push({ id: td.id, name: td.name ?? null, file, img: null,
-                                                  state: td.state || null, exifDone: td.exif !== false });
-      }
-      if (restored.length) await mapReady;   // (the map can take seconds: a photo may be opened meanwhile)
-      if (restored.length && tabs.some(t => t.file)) {
-        // A photo opened while the saved work was read: it stays shown, the saved tabs go before it
-        const shown = tabs[activeTab];
-        tabs = [...restored, ...tabs.filter(t => t.file)];
-        activeTab = tabs.indexOf(shown);
-        if (activeTab < 0) { activeTab = tabs.length - 1; await showTab(tabs[activeTab]); }
-        else renderTabs();
-      } else if (restored.length) {
-        const activeId = data.tabs[data.active]?.id;
-        tabs = restored;
-        activeTab = Math.max(0, tabs.findIndex(t => t.id === activeId));
-        stopSpin();
-        if (data.map) map.jumpTo({ center: data.map.center, zoom: data.map.zoom, bearing: data.map.bearing, pitch: data.map.pitch });
-        if (TILE_SETS[data.basemap]) setBasemap(data.basemap);
-        await showTab(tabs[activeTab]);
-      }
-    }
-  } catch (err) {
-    tabs = [emptyTab()]; activeTab = 0;
-    showTab(tabs[0]);
-    showToast('The saved work could not be restored. Starting fresh.');
-  }
+  if (!autosaveOn) { await autosaveClearStore(); autosaveReady = true; return; }
+  claimAutosave();   // the tab before is covered now
+  try { await openAutosaveDb(); }
+  catch (err) { autosaveReady = true; return; }   // no IndexedDB here: work without autosave (nothing can be written either)
+  await restoreSaved();
   autosaveReady = true;
-  if (autosaveOwner) autosaveWrite();   // tidies photos the saved state no longer lists
+  autosaveWrite();   // tidies photos the saved state no longer lists
 }
 
+const readState = async () => (await autosaveTx('readonly', store => store.get('state'))) ?? null;
+async function readPhoto(id) {
+  const file = await autosaveTx('readonly', store => store.get('img:' + id));
+  return file instanceof Blob ? file : null;
+}
+
+// A saved state, and its tabs that have a photo; throws when it is not one
+function parseSaved(json) {
+  const data = JSON.parse(json);
+  if (!Array.isArray(data?.tabs)) throw new Error('not a saved state');
+  return { data, list: data.tabs.filter(td => td && typeof td.id === 'string' && td.hasFile) };
+}
+
+// Reads all a saved state needs before anything on screen changes. A photo that cannot be read
+// costs only itself: its tab keeps the measurements, and the stored photo stays.
+async function readSaved(json) {
+  const { data, list } = parseSaved(json), restored = [];
+  for (const td of list) {
+    const file = await readPhoto(td.id).catch(() => null);
+    // exif: older saves did not say; their tabs had it read before they were saved
+    restored.push({ ...emptyTab(), id: td.id, name: td.name ?? null, file, lost: file ? null : td.photo || {},
+                    state: td.state || null, exifDone: td.exif !== false, opened: true });
+  }
+  if (restored.length) await mapReady;   // (the map can take seconds: a photo may be opened meanwhile)
+  return { data, restored };
+}
+
+// Shows it, next to what is open. If that fails, for whatever reason, the saved copy is kept and
+// autosave pauses: deleting it would turn an error in here into lost work. Returns whether it worked.
+async function showSaved({ data, restored }) {
+  const shown = tabs[activeTab], own = tabs.filter(hasPhoto);
+  try {
+    if (restored.length && own.length) {
+      // A photo opened while the saved work was read: it stays shown, the saved tabs go before it
+      tabs = [...restored, ...own];
+      activeTab = tabs.indexOf(shown);
+      if (activeTab < 0) { activeTab = tabs.length - 1; await showTab(tabs[activeTab]); }
+      else renderTabs();
+    } else if (restored.length) {
+      const activeId = data.tabs[data.active]?.id;
+      tabs = restored;
+      activeTab = Math.max(0, tabs.findIndex(t => t.id === activeId));
+      stopSpin();
+      savedView = data.map || null;
+      if (map && data.map) map.jumpTo({ center: data.map.center, zoom: data.map.zoom, bearing: data.map.bearing, pitch: data.map.pitch });
+      if (TILE_SETS[data.basemap]) { if (map) setBasemap(data.basemap); else currentTile = data.basemap; }
+      await showTab(tabs[activeTab]);
+    }
+    return true;
+  } catch (err) {
+    console.error('SiliconAperture: the saved work could not be shown.', err);
+    pauseAutosave();
+    tabs = own.length ? own : [emptyTab()];
+    activeTab = Math.max(0, tabs.indexOf(shown));
+    await showTab(tabs[activeTab]);
+    return false;
+  }
+}
+
+async function restoreSaved() {
+  let saved = null;
+  try {
+    const json = await readState();
+    if (json !== null) saved = await readSaved(json);
+  } catch (err) {   // it is there, but cannot be read: the next save would replace it
+    console.error('SiliconAperture: the saved work could not be read.', err);
+    pauseAutosave();
+    return false;
+  }
+  return saved ? showSaved(saved) : true;
+}
+
+const PAUSED_NOTE = 'Your saved work could not be read. Autosave is paused so it is not overwritten, and new work is not saved. Use Retry at the top, or Clear to delete the saved work.';
+
+// Saved work that cannot be read or shown is kept, never deleted: nothing is written over it
+function pauseAutosave() {
+  autosavePaused = true;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  updateAutosaveControls();   // says so (showAutosaveTrouble)
+}
+
+// Retry: reads the saved work again, and puts it before what was opened since
+async function retryAutosave() {
+  if (!autosavePaused) return;
+  autosavePaused = false;
+  autosaveReady = false;   // nothing is written until it is read
+  updateAutosaveControls();
+  const ok = await restoreSaved();
+  autosaveReady = true;
+  if (!ok) return;
+  autosaveAgain();
+  showToast('Your saved work is back, and autosave goes on.', 'success');
+}
+
+// Deletes the saved copy; resolves to whether that worked
 function autosaveClearStore() {
   clearTimeout(autosaveTimer);
   autosaveTimer = null;
-  return autosaveTx('readwrite', store => { store.clear(); }).catch(() => {});
+  autosaveClearing++;
+  return autosaveTx('readwrite', store => { store.clear(); }, true)
+    .then(() => {   // nothing left to protect
+      autosavePaused = autosaveFailing = false;
+      tabs.forEach(t => { t.photoSaveFailed = false; });
+      return true;
+    }, () => false)
+    .finally(() => { autosaveClearing--; updateAutosaveControls(); });
 }
+const NOT_DELETED = "the saved copy could not be deleted. Clear this site's data in the browser settings.";
 
-// The Autosave switch (as in TracePoint and ShadowFinder): off deletes the saved copy at once and
-// stops saving; on saves the work there is now. Shared by all browser tabs (localStorage).
+// The Autosave switch (as in TracePoint): off deletes the saved copy and holds in every open tab. On
+// is for the work in this tab only, so not while another tab has switched it on: the saved copy is
+// the work there.
 function setAutosave(on) {
+  if (on && storageGet('sa-autosave') === '1') {
+    showToast('Autosave is already on in another tab. To save here, reload this tab: it then shows the saved work instead of its own.');
+    updateAutosaveControls();
+    return;
+  }
   autosaveOn = on;
   storageSet('sa-autosave', on ? '1' : '0');
-  if (on) {
-    autosaveWarned = false;
-    if (autosaveOwner) { tabs.forEach(autosavePutImage); autosaveWrite(); }
-    showToast('Autosave on: your work is kept in this browser.', 'success');
-  } else {
-    autosaveClearStore();
-    showToast('Autosave off: the saved copy was deleted.', 'success');
-  }
+  if (on) claimAutosave();
+  autosaveClearStore().then(ok => {
+    if (on) {
+      autosaveAgain();
+      showToast('Autosave on: your work is kept in this browser.', 'success');
+    } else if (!autosaveOn) {
+      showToast(ok ? 'Autosave off: the saved copy was deleted.' : 'Autosave is off, but ' + NOT_DELETED, ok ? 'success' : 'error');
+    }
+  });
 }
-window.addEventListener('storage', e => {
-  if (e.key !== 'sa-autosave') return;
-  autosaveOn = e.newValue !== '0';
-  if (!autosaveOn) { clearTimeout(autosaveTimer); autosaveTimer = null; }
-  else if (autosaveOwner && autosaveReady) { tabs.forEach(autosavePutImage); autosaveWrite(); }
-  updateAutosaveControls();
-});
 
 // Clear: delete the saved copy and start empty
 function clearSaved() {
-  if (!autosaveOwner) return showToast('SiliconAperture is open in another tab: clear the saved work there.');
-  if (!confirm('Delete the saved photos and measurements and start empty? This cannot be undone.')) return;
-  autosaveClearStore().then(() => {
+  if (!ownsAutosave()) return showToast('Another SiliconAperture tab saves now: clear the saved work there.');
+  if (!confirm((autosavePaused ? 'Your saved work could not be read. Clear deletes it for good.\n\n' : '') +
+               'Delete the saved photos and measurements and start empty? This cannot be undone.')) return;
+  autosaveClearStore().then(ok => {
+    if (!ok) { scheduleAutosave(); return showToast('Nothing was cleared: ' + NOT_DELETED); }
     tabs = [emptyTab()];
     activeTab = 0;
     showTab(tabs[0]);
+    autosaveWrite();   // a save that was still running may have put something back
     if (map) { showWholeGlobe(); map.once('moveend', startIdleSpin); }
     showToast('Saved work cleared.', 'success');
   });
@@ -2731,20 +2996,29 @@ function clearSaved() {
 function updateAutosaveControls() {
   const swAutosave = document.getElementById('sw-autosave'), btnClearSaved = document.getElementById('btn-clear-saved');
   swAutosave.checked = autosaveOn;
-  btnClearSaved.disabled = !(autosaveOn && autosaveOwner && tabs.some(t => t.file));
-  document.getElementById('autosave-ctl').classList.toggle('not-owner', !autosaveOwner);
-  btnClearSaved.title = autosaveOwner
+  const owner = ownsAutosave();
+  btnClearSaved.disabled = !(autosaveOn && owner && (autosavePaused || tabs.some(hasPhoto)));
+  document.getElementById('btn-retry-saved').style.display = autosavePaused ? '' : 'none';
+  showAutosaveTrouble();
+  document.getElementById('autosave-ctl').classList.toggle('not-owner', autosaveOn && !owner);
+  btnClearSaved.title = owner
     ? 'Delete the saved photos and measurements and start empty'
-    : 'SiliconAperture is open in another tab: that tab saves, this one starts once it is closed.';
+    : 'Another SiliconAperture tab saves now: this one does not.';
 }
 document.getElementById('sw-autosave').addEventListener('change', e => { setAutosave(e.target.checked); updateAutosaveControls(); });
 document.getElementById('btn-clear-saved').addEventListener('click', clearSaved);
+document.getElementById('btn-retry-saved').addEventListener('click', retryAutosave);
+document.getElementById('autosave-note').addEventListener('click', e => showToast(e.currentTarget.title));
 document.getElementById('btn-demo-top').addEventListener('click', loadDemo);
 updateAutosaveControls();
 
-// Leaving or hiding the page writes what is still pending
-document.addEventListener('visibilitychange', () => { if (document.hidden && autosaveTimer) autosaveWrite(); });
-window.addEventListener('pagehide', () => { if (autosaveTimer) autosaveWrite(); });
+// Leaving or hiding the page saves what is still waiting, or was changed during a save still running
+function flushAutosave() { if (autosaveTimer !== null || autosaveRunning) autosaveWrite(); }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushAutosave();
+  else checkOtherTabs();   // a page the browser had frozen missed the event
+});
+window.addEventListener('pagehide', flushAutosave);
 
 /* ─── RESIZE ─────────────────────────────────────────────────── */
 // Panels change size with the window and with the divider: follow both.
