@@ -86,15 +86,13 @@ Every request, every stored value and all caveats: **[docs/privacy.md](docs/priv
 
 ---
 
-## Run it locally
+## Recognition
 
-A static site, no build step. Serve the folder with anything:
+### Curated Lists
 
-```bash
-npx serve .
-# or
-python3 -m http.server
-```
+| List | Section | Stars |
+|---|---|---|
+| [cipher387/osint_stuff_tool_collection](https://github.com/cipher387/osint_stuff_tool_collection) | Image Analyze | ![Stars](https://img.shields.io/github/stars/cipher387/osint_stuff_tool_collection?style=flat&label=) |
 
 ---
 
