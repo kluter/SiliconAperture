@@ -93,6 +93,7 @@ Every request, every stored value and all caveats: **[docs/privacy.md](docs/priv
 | List | Section | Stars |
 |---|---|---|
 | [cipher387/osint_stuff_tool_collection](https://github.com/cipher387/osint_stuff_tool_collection) | Image Analyze | ![Stars](https://img.shields.io/github/stars/cipher387/osint_stuff_tool_collection?style=flat&label=) |
+| [The-Osint-Toolbox/Geolocation-OSINT](https://github.com/The-Osint-Toolbox/Geolocation-OSINT) | Geolocation | ![Stars](https://img.shields.io/github/stars/The-Osint-Toolbox/Geolocation-OSINT?style=flat&label=) |
 
 ---
 
