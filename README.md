@@ -10,6 +10,8 @@
 
 <p align="center"><sub>Imagery © Esri, Maxar, Earthstar Geographics · Dark map © Esri, TomTom, Garmin, <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors</sub></p>
 
+**How close does it get?** The high-rise in the demo is the Seeturm in Berlin-Spandau, [56 m tall according to the Tagesspiegel](https://leute.tagesspiegel.de/spandau/kiezkamera/2020/07/28/132674/) (in German). Measured from the boat, 540 m away, it comes out at 57.95 m: 3.5 % off.
+
 ---
 
 ## Background
@@ -64,7 +66,11 @@ Portrait photos, crops, telephoto and ultrawide shots, and unknown cameras, and 
 
 The pinhole diagram above the map shows what is still missing. Every control, key and accepted coordinate format: **[docs/controls.md](docs/controls.md)**.
 
-![SiliconAperture in distance mode, with the solved distance drawn as a ring on the map](assets/SiliconAperture_SolveDistance.png)
+**Known size instead of known distance?** Switch **Solve for** to **Distance**, type the size and click the object on the map: the camera stood somewhere on the ring. Here it runs through the GPS position saved in the photo.
+
+![The high-rise is marked on the photo and its known height of 56 m typed in; the distance of 525 m appears as a ring around the building on the map, and the ring passes through the GPS position of the photo](assets/SiliconAperture_Ring.gif)
+
+<p align="center"><sub>Imagery © Esri, Maxar, Earthstar Geographics · Dark map © Esri, TomTom, Garmin, <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors</sub></p>
 
 ---
 
