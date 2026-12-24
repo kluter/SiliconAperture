@@ -6,7 +6,9 @@
 
 **[Try it live → kluter.github.io/SiliconAperture](https://kluter.github.io/SiliconAperture/)**
 
-![SiliconAperture](assets/SiliconAperture_Demo.gif)
+![A photo of a high-rise is dropped in, its roof and base are marked, and with the distance measured on the satellite map its height appears; dragging the roof mark changes the result](assets/SiliconAperture_Hero.gif)
+
+<p align="center"><sub>Imagery © Esri, Maxar, Earthstar Geographics · Dark map © Esri, TomTom, Garmin, <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors</sub></p>
 
 ---
 
